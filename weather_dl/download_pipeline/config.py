@@ -15,6 +15,7 @@ import calendar
 import copy
 import dataclasses
 import itertools
+import random
 import typing as t
 
 Values = t.Union[t.List['Values'], t.Dict[str, 'Values'], bool, int, float, str]  # pytype: disable=not-supported-yet
@@ -84,6 +85,13 @@ def optimize_selection_partition(selection: t.Dict) -> t.Dict:
     """
     selection_ = copy.deepcopy(selection)
 
+    if 'year-month' in selection_.keys():
+        ym = selection_['year-month'][0]
+        year, month = map(int, ym.split('-'))
+        last_day = calendar.monthrange(year, month)[1]
+        selection_['date'] = [f'{year:04d}-{month:02d}-01/to/{year:04d}-{month:02d}-{last_day:02d}']
+        del selection_['year-month']
+
     if 'date_range' in selection_.keys():
         selection_['date'] = selection_['date_range'][0]
         del selection_['date_range']
@@ -122,5 +130,11 @@ def optimize_selection_partition(selection: t.Dict) -> t.Dict:
         del selection_['day']
         del selection_['month']
         del selection_['year']
+
+    if 'nocache' in selection_:
+        # Replace the fixed `nocache='123'` (from `no_cache=true` in parsers.py)
+        # with a fresh random token per attempt so initial fetches and Fetcher
+        # retries do not reuse the same expired cached URL.
+        selection_['nocache'] = str(random.randint(100000, 999999))
 
     return selection_
