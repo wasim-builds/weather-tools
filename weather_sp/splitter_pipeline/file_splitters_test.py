@@ -236,6 +236,147 @@ class TestGribSplitter:
         )
         splitter.split_data()
 
+    def test_should_skip_dynamic_datetime_templates(self, data_dir, grib_splitter):
+        input_path = f'{data_dir}/era5_sample.grib'
+        for pattern in [
+            f'{data_dir}/split_files/weather_{{date:%Y%m%d_%H%M}}.grib',
+            f'{data_dir}/split_files/{{datetime.strptime(f"{{time}}", "%H%M").strftime("%H:%M:%S")}}.grib',
+        ]:
+            splitter = grib_splitter(
+                input_path,
+                OutFileInfo(pattern, formatting='', ending='', template_folders=[])
+            )
+            assert splitter.should_skip() is False
+
+    def test_split_data_datetime_format_spec_grib_v1(self, data_dir):
+        input_path = f'{data_dir}/era5_sample.grib'
+        pattern = f'{data_dir}/split_files/weather_{{date:%Y%m%d_%H%M}}.grib'
+        splitter = GribSplitter(
+            input_path,
+            get_output_file_info(filename=input_path, out_pattern=pattern)
+        )
+        splitter.split_data()
+        expected = f'{data_dir}/split_files/weather_20170102_0000.grib'
+        assert os.path.exists(expected)
+
+    def test_split_data_datetime_strptime_grib_v1(self, data_dir):
+        input_path = f'{data_dir}/era5_sample.grib'
+        pattern = (
+            f'{data_dir}/split_files/'
+            'test-file_{date}-{datetime.strptime(f"{time}", "%H%M").strftime("%H:%M:%S")}.grib'
+        )
+        splitter = GribSplitter(
+            input_path,
+            get_output_file_info(filename=input_path, out_pattern=pattern)
+        )
+        splitter.split_data()
+        expected = f'{data_dir}/split_files/test-file_20170102-00:00:00.grib'
+        assert os.path.exists(expected)
+
+    @pytest.mark.parametrize(
+        'pattern_template,grib_get_output,expected_raw_arg,expected_rel_file',
+        [
+            (
+                '{out_dir}/weather_{{date:%Y%m%d_%H%M}}.grib',
+                b'20170102\n',
+                '[date:s]',
+                'weather_20170102_0000.grib',
+            ),
+            (
+                '{out_dir}/test-file_{{date}}-{{datetime.strptime(f"{{time}}", "%H%M").strftime("%H:%M:%S")}}.grib',
+                b'20170102 1200\n',
+                '[date:s]DELIMITER[time:s]',
+                'test-file_20170102-12:00:00.grib',
+            ),
+            (
+                '{out_dir}/{{date:%Y}}/{{date:%m}}/weather_{{date:%Y%m%d}}.grib',
+                b'20170102\n',
+                '[date:s]',
+                '2017/01/weather_20170102.grib',
+            ),
+        ],
+    )
+    def test_grib_splitter_v2_datetime_templates(
+        self,
+        data_dir,
+        pattern_template,
+        grib_get_output,
+        expected_raw_arg,
+        expected_rel_file,
+    ):
+        input_path = f'{data_dir}/era5_sample.grib'
+        out_dir = f'{data_dir}/split_files'
+        pattern = pattern_template.format(out_dir=out_dir)
+        splitter = GribSplitterV2(
+            input_path,
+            get_output_file_info(filename=input_path, out_pattern=pattern),
+        )
+        uploaded_files = []
+
+        def fake_which(cmd):
+            return f'/usr/bin/{cmd}'
+
+        def fake_run(args, check=True):
+            # Ensure literal Python datetime expressions are never passed to grib_copy.
+            dest = args[-1]
+            assert '{' not in dest and '}' not in dest
+            assert os.path.basename(dest) == expected_raw_arg
+            raw_name = grib_get_output.decode('utf-8').strip().replace(' ', 'DELIMITER')
+            with open(os.path.join(os.path.dirname(dest), raw_name), 'wb') as f:
+                f.write(b'GRIB')
+
+        def fake_copy_dir(src, dst):
+            assert dst == out_dir
+            for root, _, files in os.walk(src):
+                for name in files:
+                    rel = os.path.relpath(os.path.join(root, name), src)
+                    uploaded_files.append(rel.replace(os.sep, '/'))
+
+        with patch('weather_sp.splitter_pipeline.file_splitters.shutil.which', side_effect=fake_which), \
+                patch('weather_sp.splitter_pipeline.file_splitters.subprocess.Popen'), \
+                patch('weather_sp.splitter_pipeline.file_splitters.subprocess.check_output',
+                      return_value=grib_get_output), \
+                patch('weather_sp.splitter_pipeline.file_splitters.subprocess.run', side_effect=fake_run), \
+                patch('weather_sp.splitter_pipeline.file_splitters.copy_dir', side_effect=fake_copy_dir):
+            splitter.split_data()
+
+        assert uploaded_files == [expected_rel_file]
+
+    def test_grib_splitter_v2_datetime_template_empty_prefix(self, data_dir):
+        input_path = f'{data_dir}/era5_sample.grib'
+        pattern = '{datetime.strptime(f"{time}", "%H%M").strftime("%H:%M:%S")}.grib'
+        splitter = GribSplitterV2(
+            input_path,
+            get_output_file_info(filename=input_path, out_pattern=pattern),
+        )
+        uploaded_files = []
+
+        def fake_which(cmd):
+            return f'/usr/bin/{cmd}'
+
+        def fake_run(args, check=True):
+            dest = args[-1]
+            assert '{' not in dest and '}' not in dest
+            assert os.path.basename(dest) == '[time:s]'
+            with open(os.path.join(os.path.dirname(dest), '1200'), 'wb') as f:
+                f.write(b'GRIB')
+
+        def fake_copy_dir(src, dst):
+            assert dst == '.'
+            for root, _, files in os.walk(src):
+                for name in files:
+                    uploaded_files.append(os.path.relpath(os.path.join(root, name), src))
+
+        with patch('weather_sp.splitter_pipeline.file_splitters.shutil.which', side_effect=fake_which), \
+                patch('weather_sp.splitter_pipeline.file_splitters.subprocess.Popen'), \
+                patch('weather_sp.splitter_pipeline.file_splitters.subprocess.check_output',
+                      return_value=b'1200\n'), \
+                patch('weather_sp.splitter_pipeline.file_splitters.subprocess.run', side_effect=fake_run), \
+                patch('weather_sp.splitter_pipeline.file_splitters.copy_dir', side_effect=fake_copy_dir):
+            splitter.split_data()
+
+        assert uploaded_files == ['12:00:00.grib']
+
 
 class TestNetCdfSplitter:
 
@@ -372,4 +513,13 @@ class TestDrySplitter:
                                            ending='',
                                            template_folders=[]))
         with pytest.raises(ValueError):
+            splitter.split_data()
+
+    def test_path_with_datetime_templates(self):
+        for pattern in [
+            'gs://my_bucket/splits/weather_{date:%Y%m%d_%H%M}.grib',
+            'gs://my_bucket/splits/{datetime.strptime(f"{time}", "%H%M").strftime("%H:%M:%S")}.grib',
+        ]:
+            out_info = get_output_file_info(filename='a/b/file.grib', out_pattern=pattern)
+            splitter = DrySplitter('a/b/file.grib', out_info)
             splitter.split_data()

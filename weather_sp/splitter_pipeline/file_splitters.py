@@ -18,7 +18,6 @@ import logging
 import os
 import re
 import shutil
-import string
 import subprocess
 import tempfile
 import typing as t
@@ -33,7 +32,7 @@ from apache_beam.io.filesystem import CompressionTypes, FileSystem, CompressedFi
 from apache_beam.io.filesystems import FileSystems
 from apache_beam.utils import retry
 
-from .file_name_utils import OutFileInfo
+from .file_name_utils import OutFileInfo, _iter_template_parts
 
 # For uploading / downloading retry logic.
 INITIAL_DELAY = 1.0  # Initial delay in seconds.
@@ -133,9 +132,9 @@ class FileSplitter(abc.ABC):
         if self.force_split:
             return False
 
-        if "datetime" in self.output_info.unformatted_output_path():
-            # Templates with datetime expressions cannot be reliably glob-matched
-            # with wildcard values, so we skip the pre-split check.
+        if self.output_info.has_dynamic_formatting():
+            # Templates with format specs or datetime expressions cannot be
+            # reliably glob-matched with wildcard values, so skip the pre-split check.
             return False
 
         for match in FileSystems().match([
@@ -185,9 +184,13 @@ class GribSplitter(FileSplitter):
                     # Iterate through the split dimensions of the grib message in order to
                     # produce the right output file.
                     splits = dict()
+                    has_dynamic = self.output_info.has_dynamic_formatting()
                     for dim in self.output_info.split_dims():
                         try:
-                            splits[dim] = getattr(grb, dim)
+                            val = getattr(grb, dim)
+                            if has_dynamic and dim in ('time', 'dataTime', 'validityTime') and isinstance(val, int):
+                                val = f'{val:04d}'
+                            splits[dim] = val
                         except RuntimeError:
                             self.logger.error(
                                 'Variable not found in grib: %s', dim)
@@ -239,38 +242,12 @@ class GribSplitterV2(GribSplitter):
                 raise EnvironmentError(f'binary {name!r} is not available in the current environment!')
 
         unformatted_output_path = self.output_info.unformatted_output_path()
-        prefix, _ = os.path.split(next(iter(string.Formatter().parse(unformatted_output_path)))[0])
-        _, tail = unformatted_output_path.split(prefix)
-
-        # Replace { with [ and } with ] only for non-numeric values inside {} of tail
-        output_str = re.sub(r'\{(\w+)\}', self.replace_non_numeric_bracket, tail)
-
-        # Build variables dict for template substitution
-        variables = {}
-        for i, folder in enumerate(self.output_info.template_folders):
-            variables[str(i)] = folder
-            variables[f'_{i}'] = folder
-
-        # Substitute template folders, leaving datetime expressions intact
-        output_template = []
-        last_end = 0
-        for match in re.finditer(r'\{([^{}]*)\}', output_str):
-            output_template.append(output_str[last_end:match.start()])
-            field_expr = match.group(1)
-            if not field_expr:
-                output_template.append(match.group(0))
-            elif field_expr.isdigit() and int(field_expr) < len(self.output_info.template_folders):
-                output_template.append(self.output_info.template_folders[int(field_expr)])
-            else:
-                # Keep datetime expressions and other non-positional fields as-is
-                # for grib_copy to handle
-                output_template.append(match.group(0))
-            last_end = match.end()
-        output_template.append(output_str[last_end:])
-        output_template = ''.join(output_template)
+        first_literal = next(iter(_iter_template_parts(unformatted_output_path)))[0]
+        prefix, _ = os.path.split(first_literal)
+        tail = unformatted_output_path[len(prefix):] if prefix else unformatted_output_path
+        has_dynamic = self.output_info.has_dynamic_formatting()
 
         delimiter = 'DELIMITER'
-        flat_output_template = output_template.replace('/', delimiter)
         split_dims = self.output_info.split_dims()
         # Construct a string where each split dimension is "dim:s".
         # This ensures dims like time are represented as 0600 instead of 600.
@@ -315,27 +292,65 @@ class GribSplitterV2(GribSplitter):
 
             with tempfile.TemporaryDirectory() as tmpdir:
                 self.logger.info('Performing split.')
-                dest = os.path.join(tmpdir, flat_output_template)
-                if self.grib_filter_expression:
-                    subprocess.run([grib_copy_cmd, "-w",
-                                    self.grib_filter_expression,
-                                    local_file.name, dest], check=True)
-                else:
-                    subprocess.run([grib_copy_cmd, local_file.name, dest],
-                                   check=True)
+                num_files = 0
+                if has_dynamic:
+                    # grib_copy cannot evaluate Python format specs or datetime
+                    # expressions, so split by raw dimension keys into a staging
+                    # directory and rename each file with formatted_output_path().
+                    output_paths_set = set(output_paths)
+                    raw_template = delimiter.join(f'[{dim}:s]' for dim in split_dims)
+                    with tempfile.TemporaryDirectory() as raw_dir:
+                        dest = os.path.join(raw_dir, raw_template)
+                        if self.grib_filter_expression:
+                            subprocess.run([grib_copy_cmd, "-w",
+                                            self.grib_filter_expression,
+                                            local_file.name, dest], check=True)
+                        else:
+                            subprocess.run([grib_copy_cmd, local_file.name, dest],
+                                           check=True)
 
-                files = os.listdir(tmpdir)
-                num_files = len(files)
-                for f in files:
-                    if delimiter in f:
-                        new_rel_path = f.replace(delimiter, '/').lstrip('/')
-                        new_path = os.path.join(tmpdir, new_rel_path)
-                        os.makedirs(os.path.dirname(new_path), exist_ok=True)
-                        shutil.move(os.path.join(tmpdir, f), new_path)
+                        for raw_name in os.listdir(raw_dir):
+                            raw_values = raw_name.split(delimiter)
+                            if len(raw_values) != len(split_dims):
+                                continue
+                            splits = dict(zip(split_dims, raw_values))
+                            output_path = self.output_info.formatted_output_path(splits)
+                            if output_path not in output_paths_set:
+                                continue
+                            rel_path = (
+                                output_path[len(prefix):] if prefix and output_path.startswith(prefix)
+                                else output_path
+                            ).lstrip('/')
+                            new_path = os.path.join(tmpdir, rel_path)
+                            os.makedirs(os.path.dirname(new_path), exist_ok=True)
+                            shutil.move(os.path.join(raw_dir, raw_name), new_path)
+                            num_files += 1
+                else:
+                    # Replace { with [ and } with ] only for non-numeric values inside {} of tail
+                    output_str = re.sub(r'\{(\w+)\}', self.replace_non_numeric_bracket, tail)
+                    output_template = output_str.format(*self.output_info.template_folders)
+                    flat_output_template = output_template.replace('/', delimiter)
+                    dest = os.path.join(tmpdir, flat_output_template)
+                    if self.grib_filter_expression:
+                        subprocess.run([grib_copy_cmd, "-w",
+                                        self.grib_filter_expression,
+                                        local_file.name, dest], check=True)
+                    else:
+                        subprocess.run([grib_copy_cmd, local_file.name, dest],
+                                       check=True)
+
+                    files = os.listdir(tmpdir)
+                    num_files = len(files)
+                    for f in files:
+                        if delimiter in f:
+                            new_rel_path = f.replace(delimiter, '/').lstrip('/')
+                            new_path = os.path.join(tmpdir, new_rel_path)
+                            os.makedirs(os.path.dirname(new_path), exist_ok=True)
+                            shutil.move(os.path.join(tmpdir, f), new_path)
 
                 if num_files:
                     self.logger.info('Uploading %d split files for %r.', num_files, self.input_path)
-                    copy_dir(tmpdir, prefix)
+                    copy_dir(tmpdir, prefix or '.')
                     self.logger.info('Finished uploading %r', self.input_path)
                 else:
                     self.logger.error('No files generated for %r. Splitting failed.', self.input_path)
